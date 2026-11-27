@@ -23,7 +23,7 @@ class Settings(BaseSettings):
             user=self.db_user,
             password=self.db_password,
             dbname=self.db_name,
-            connect_timeout=5,
+            connect_timeout=2,
         )
 
 

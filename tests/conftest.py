@@ -10,7 +10,7 @@ os.environ.setdefault("DB_USER", "guestbook")
 os.environ.setdefault("DB_PASSWORD", "ci_test_password")
 os.environ.setdefault("DB_NAME", "guestbook_test")
 
-from main import app, connect
+from main import app, connect  # noqa: E402
 
 
 @pytest.fixture

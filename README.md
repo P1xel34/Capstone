@@ -1,175 +1,148 @@
-# Гостевая книга — FastAPI + PostgreSQL
+# Гостевая книга — FastAPI + PostgreSQL + Observability
 
-Небольшой API: приветствие, проверка работы, добавление и чтение сообщений.
-Приложение упаковано в Docker, PostgreSQL хранит сообщения в отдельном volume.
-GitHub Actions запускает Ruff и pytest на push и pull request. После успешной
-проверки push в main собирает и публикует образ в GHCR с тегом latest.
+Учебный сервис гостевой книги. Помимо исходного API, проект собирает RED-метрики, пишет JSON-логи, проверяет готовность PostgreSQL и отправляет алерты через Prometheus и Alertmanager. Grafana автоматически подключает Prometheus и загружает дашборд.
 
-## Быстрый запуск в Windows (PowerShell)
+## Что добавлено
 
-Нужны запущенный Docker Desktop с Linux containers и Docker Compose v2.
-Откройте терминал в папке проекта, где лежит compose.yaml.
+- `GET /health` — liveness: быстрый ответ процесса без обращения к БД.
+- `GET /ready` — readiness: выполняет `SELECT 1`; при недоступной PostgreSQL возвращает HTTP 503.
+- JSON-логирование через `structlog` каждого HTTP-запроса: время, метод, путь, статус и длительность. Тела запросов, query string и заголовки авторизации не записываются.
+- `GET /metrics` — Prometheus Counter `http_requests_total` и Histogram `http_request_duration_seconds`.
+- Prometheus собирает метрики каждые 5 секунд и проверяет правила из `prometheus/alert_rules.yml`.
+- Alertmanager отправляет уведомления на `/alerts/webhook` внутри Docker-сети; приложение пишет структурированное событие `alert_received`.
+- Grafana автоматически подключает Prometheus и импортирует RED-дашборд (Rate, Duration p95, Errors).
+- k6 создаёт постоянный контролируемый поток запросов; он должен активировать алерт `GuestbookHighRequestRate`.
 
-При первом запуске:
+## Запуск в Windows (PowerShell)
 
-```powershell
-Copy-Item .env.example .env
-notepad .env
-```
+Нужен Docker Desktop с Linux containers и Docker Compose v2. Из корня проекта:
 
-Замените POSTGRES_PASSWORD на свой локальный пароль и сохраните файл.
-После настройки запуск выполняется одной командой:
+В архиве уже есть заполненный временными локальными паролями файл `.env`. При необходимости откройте его и замените значения `POSTGRES_PASSWORD` и `GRAFANA_ADMIN_PASSWORD` на собственные. Файл `.env` исключён из Git через `.gitignore`; не публикуйте его и не отправляйте в репозиторий. Шаблон без паролей находится в `.env.example`.
+
+Запустите весь стек одной командой:
 
 ```powershell
 docker compose up --build -d --wait
 ```
 
-Откройте:
+Откройте сервисы:
 
-- http://localhost:8000/ — приветствие;
-- http://localhost:8000/health — ответ `{"status":"ok"}`;
-- http://localhost:8000/docs — Swagger UI для отправки сообщений;
-- http://localhost:8000/messages — список сообщений.
+| Сервис | Адрес | Назначение |
+|---|---|---|
+| Guestbook API | http://localhost:8000/docs | Swagger UI |
+| Liveness | http://localhost:8000/health | Проверка процесса |
+| Readiness | http://localhost:8000/ready | Проверка PostgreSQL |
+| Метрики | http://localhost:8000/metrics | Prometheus exposition |
+| Prometheus | http://localhost:9090 | Targets, метрики и срабатывания правил |
+| Grafana | http://localhost:3000 | RED-дашборд |
+| Alertmanager | http://localhost:9093 | Состояния и группы алертов |
 
-В Swagger раскройте POST /messages → Try it out, отправьте:
+Логин и пароль Grafana задаются в `.env` (по умолчанию пользователь `admin`; обязательно задайте собственный пароль).
+
+## Проверка приёмочного сценария
+
+### 1. Убедиться, что приложение готово
+
+```powershell
+Invoke-RestMethod http://localhost:8000/health
+Invoke-RestMethod http://localhost:8000/ready
+```
+
+Оба запроса должны вернуть HTTP 200, пока PostgreSQL работает.
+
+### 2. Убедиться, что собираются RED-метрики
+
+Откройте `http://localhost:9090/targets`: target `guestbook` должен быть в состоянии `UP`. В Grafana откройте дашборд **Guestbook — RED metrics**. В нём есть три панели: скорость запросов, p95 задержки и частота ответов 5xx.
+
+### 3. Запустить контролируемую нагрузку
+
+Из корня проекта:
+
+```powershell
+docker compose --profile testing run --rm k6
+```
+
+k6 в течение 45 секунд создаёт около 10 итераций в секунду (каждая итерация делает несколько HTTP-запросов). Правило `GuestbookHighRequestRate` должно перейти в `firing`. Проверьте:
+
+- Prometheus → **Alerts**: правило `GuestbookHighRequestRate`;
+- Alertmanager → http://localhost:9093: активное уведомление;
+- логи API: событие `alert_received`.
+
+Посмотреть логи приложения:
+
+```powershell
+docker compose logs --tail 100 app
+```
+
+Каждая строка прикладного лога — отдельный JSON-объект. В лог не попадают тела запросов, пароли, query string или заголовки авторизации.
+
+### 4. Проверить отказ PostgreSQL
+
+```powershell
+docker compose stop db
+```
+
+`GET /health` продолжает возвращать HTTP 200, а `GET /ready` должен вернуть HTTP 503. После проверки восстановите базу:
+
+```powershell
+docker compose start db
+docker compose up -d --wait
+```
+
+## API гостевой книги
+
+Добавить сообщение:
 
 ```json
 {"author":"Матвей","text":"Привет из Docker!"}
 ```
 
-После этого GET /messages должен вернуть добавленное сообщение.
+Отправьте его через `POST /messages` в Swagger. `GET /messages` возвращает сообщения от новых к старым. PostgreSQL хранит их в постоянном Docker volume `postgres_data`.
 
-## Устройство проекта
+## Локальные проверки
 
-- main.py — API и создание таблицы при старте.
-- config.py — настройки через pydantic-settings.
-- pyproject.toml, uv.lock, .python-version — зависимости и Python 3.12.
-- Dockerfile — сначала установка зависимостей, затем копирование кода.
-- compose.yaml — приложение, PostgreSQL, healthcheck и постоянный volume.
-- tests/ — 6 тестов; проверки сообщений используют настоящую PostgreSQL.
-- .github/workflows/ci.yml — проверка и публикация образа.
-
-В compose приложение подключается к базе по имени `db`. Значения DB_USER,
-DB_PASSWORD и DB_NAME берутся из POSTGRES_USER, POSTGRES_PASSWORD и POSTGRES_DB
-в локальном .env. Дублировать их двумя наборами переменных не нужно.
-`.env` исключён из Git и Docker build context. `.env.example` содержит только
-пример. Порт базы не опубликован на хосте; API доступен на localhost:8000.
-
-`/health` — проверка ответа приложения, без SQL-запроса. Готовность PostgreSQL
-проверяет отдельный healthcheck базы. Схема исходной гостевой книги сохранена.
-
-## Управление
+Python 3.12 и uv. При первом `uv sync` зависимости разрешаются из `pyproject.toml`, после чего uv создаёт `uv.lock`; сохраните его в Git для фиксированных версий следующих сборок.
 
 ```powershell
-docker compose ps
-docker compose logs --tail 100 app
-docker compose logs --tail 100 db
-docker compose down
-docker compose up -d --wait
+uv sync --dev
+uv run ruff check .
 ```
 
-`down` сохраняет volume. Ключ `-v` удаляет данные — для обычной остановки его
-не используйте. Для демонстрации сохранности добавьте сообщение, выполните
-`down`, затем `up -d --wait` и проверьте GET /messages.
-
-При переносе этих файлов в существующий проект сохраните прежний `.env`,
-папку проекта и имя Compose-проекта. Значения POSTGRES_* должны соответствовать
-уже созданной базе. Изменение пароля в .env не меняет пароль существующего
-пользователя PostgreSQL в volume.
-
-## CI и образ
-
-На push и pull_request job `check` устанавливает зависимости строго по uv.lock,
-запускает Ruff и все тесты. GitHub Actions сам поднимает отдельную PostgreSQL
-для тестов; ваш локальный .env ему не нужен. Тестовый пароль в workflow относится
-только к одноразовой базе CI.
-
-Job `publish` зависит от `check` и запускается на push в main или тега vX.Y.Z. Он
-использует встроенный GITHUB_TOKEN с правом packages:write и публикует:
-
-```text
-ghcr.io/<владелец>/<репозиторий>:latest
-```
-
-Имя образа приводится к нижнему регистру. Дополнительный токен в Secrets для
-публикации создавать не нужно. В репозитории должна быть разрешена работа
-GitHub Actions; ограничения организации могут запрещать публикацию пакетов.
-
-Для запуска опубликованного образа вместо локальной сборки в PowerShell:
-
-```powershell
-$env:APP_IMAGE = "ghcr.io/YOUR_LOGIN/YOUR_REPOSITORY:latest"
-docker compose pull app
-docker compose up -d --no-build --wait
-```
-
-Замените имя на фактическое из Packages, полностью в нижнем регистре.
-Если пакет приватный, сначала авторизуйтесь через `docker login ghcr.io`
-с токеном, имеющим read:packages, либо разрешите публичное чтение пакета
-в его настройках. Не добавляйте токен в файлы проекта.
-
-Чтобы снова использовать локальную сборку:
-
-```powershell
-Remove-Item Env:APP_IMAGE
-docker compose up --build -d --wait
-```
-
-
-## Локальная проверка (не обязательна для запуска)
-
-Для Ruff и тестов установите uv и Python 3.12. В папке проекта:
-
-```powershell
-uv sync --locked
-uv run --locked ruff check .
-```
-
-Тесты сообщений очищают таблицу messages. Используйте ТОЛЬКО отдельную
-одноразовую базу, не базу с нужными сообщениями. Например:
+Для pytest нужна отдельная одноразовая PostgreSQL: тесты очищают таблицу `messages`. Не запускайте их на базе с нужными данными.
 
 ```powershell
 docker run --name guestbook-test-db --rm -d -p 127.0.0.1:5433:5432 -e POSTGRES_USER=guestbook -e POSTGRES_PASSWORD=ci_test_password -e POSTGRES_DB=guestbook_test postgres:16
 docker exec guestbook-test-db pg_isready -U guestbook -d guestbook_test
-```
-
-Если PostgreSQL ещё не готова, повторите команду pg_isready до ответа
-`accepting connections`. Затем в том же терминале:
-
-```powershell
 $env:DB_HOST = "localhost"
 $env:DB_PORT = "5433"
 $env:DB_USER = "guestbook"
 $env:DB_PASSWORD = "ci_test_password"
 $env:DB_NAME = "guestbook_test"
-uv run --locked pytest
+uv run pytest
 docker stop guestbook-test-db
 Remove-Item Env:DB_HOST, Env:DB_PORT, Env:DB_USER, Env:DB_PASSWORD, Env:DB_NAME
 ```
 
-Тесты проверяют ответы API, пустой список, сохранение и порядок сообщений,
-обработку кавычек в сообщениях, отклонение неполного запроса и специальные
-символы в пароле подключения. В GitHub Actions всё это запускается автоматически.
+GitHub Actions выполняет Ruff и pytest на отдельной PostgreSQL при push и pull request. После успешной проверки push в `main` публикует образ в GHCR с тегом `latest`, а тег `vX.Y.Z` — версионный образ.
 
-## Релиз по тегу
-
-После успешного workflow для main добавьте описание версии в CHANGELOG.md,
-закоммитьте изменения и отправьте main. Затем создайте тег на этом коммите:
+## Остановка
 
 ```powershell
-git switch main
-git pull --ff-only
-git tag v0.1.0
-git push origin v0.1.0
+docker compose down
 ```
 
-Actions повторно выполнит check, затем опубликует образ
-`ghcr.io/<владелец>/<репозиторий>:v0.1.0`. Тег latest при этом не меняется.
-Поддерживается формат vX.Y.Z без ведущих нулей. Следующие версии: v0.1.1,
-v0.2.0 и т. д. Не переносите уже опубликованные теги на другие коммиты.
-Git-тег и версионный образ создают релизный артефакт; отдельная страница
-GitHub Releases автоматически не создаётся. Создавайте теги только на
-проверенных коммитах main: workflow не проверяет принадлежность тега ветке.
+Обычная остановка сохраняет данные БД в volume. Команда `docker compose down -v` удалит volume с сообщениями и данными Grafana/Prometheus/Alertmanager — используйте её только для полного сброса учебного стенда.
 
-Для запуска версии используйте команды из раздела «CI и образ», заменив
-latest на v0.1.0. Следующую версию сначала опишите в CHANGELOG.md.
+## Структура наблюдаемости
+
+```text
+app (/metrics) ──scrape──> Prometheus ──alerts──> Alertmanager
+    │                          │                       │
+    └── JSON stdout logs       └── datasource          └── POST /alerts/webhook
+                               │                               │
+                               v                               v
+                            Grafana                       app JSON logs
+                         (RED dashboard)
+
+k6 ── HTTP load ──> app ──> GuestbookHighRequestRate alert
+```

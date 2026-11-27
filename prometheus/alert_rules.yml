@@ -1,0 +1,22 @@
+groups:
+  - name: guestbook-alerts
+    rules:
+      - alert: GuestbookHighRequestRate
+        expr: sum(rate(http_requests_total{job="guestbook"}[1m])) > 3
+        for: 10s
+        labels:
+          severity: warning
+          service: guestbook
+        annotations:
+          summary: "Высокая нагрузка на гостевую книгу"
+          description: "Сервис обрабатывает больше 3 HTTP-запросов в секунду. Проверьте RED-метрики."
+
+      - alert: GuestbookServiceDown
+        expr: up{job="guestbook"} == 0
+        for: 15s
+        labels:
+          severity: critical
+          service: guestbook
+        annotations:
+          summary: "Гостевая книга недоступна для Prometheus"
+          description: "Prometheus не может получить метрики с app:8000."
