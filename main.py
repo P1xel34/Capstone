@@ -180,7 +180,7 @@ def ready():
     try:
         with connect() as conn:
             conn.execute("SELECT 1")
-    except Exception as exc:
+    except psycopg.Error as exc:
         logger.warning("readiness_check_failed", error_type=type(exc).__name__)
         raise HTTPException(
             status_code=503,
