@@ -1,3 +1,4 @@
+import psycopg
 from fastapi.testclient import TestClient
 from psycopg.conninfo import conninfo_to_dict
 
@@ -27,7 +28,7 @@ def test_ready_returns_503_when_database_is_unavailable(client, monkeypatch):
     import main
 
     def unavailable_database():
-        raise RuntimeError("database is unavailable")
+        raise psycopg.OperationalError("database is unavailable")
 
     monkeypatch.setattr(main, "connect", unavailable_database)
     response = client.get("/ready")
